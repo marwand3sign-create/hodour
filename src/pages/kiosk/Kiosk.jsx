@@ -7,7 +7,7 @@ import { storage } from '../../lib/storage'
 import { offlineQueue } from '../../lib/offlineQueue'
 import { localCache, isNetworkError } from '../../lib/localCache'
 import { chime, say, unlock as unlockSound } from '../../lib/sound'
-import { loadModels, quickDetect, analyzeFrame, rank, classify, createBlinkDetector, scoreFromDistance } from '../../lib/faceId'
+import { loadModels, quickDetect, analyzeFrame, rank, classify, createBlinkDetector, scoreFromDistance, lookalikeIndex, decideAfterHold, STRICT_MATCH_MAX, STRICT_MARGIN } from '../../lib/faceId'
 import { EMBLEM, todayStr, fmtTime, fmtDateLong, hoursBetween, shiftHours, lateMinutes, resolveShift, DEFAULT_SHIFT, distanceMeters, clockOutAllowedAt } from '../../store'
 
 /*
@@ -42,6 +42,10 @@ const GREETING_MS = 1600 // how long the "مرحبًا فلان" card stays up
 const NEXT_READY_MS = 1200 // scanning resumes after this (overlaps the greeting fade)
 const REPEAT_GUARD_MS = 2 * 60 * 1000 // same worker again within 2 min → ignored
 const MIN_FACE_PX = 80
+// "Already recorded" is shown without a countdown only after this many
+// consecutive frames confidently match the same worker — a single frame of a
+// relative must never be enough to name someone else.
+const ALREADY_STREAK = 3
 const ROSTER_KEY = 'kiosk:roster'
 const HEARTBEAT_MS = 60 * 1000
 
@@ -57,6 +61,8 @@ export default function Kiosk() {
   const greetTimerRef = useRef(null)
 
   const rosterRef = useRef([])
+  const lookalikesRef = useRef(new Map()) // userId → distance to closest other enrolled worker
+  const streakRef = useRef({ userId: null, n: 0 })
   const ctxRef = useRef({ shift: DEFAULT_SHIFT, departments: [], records: [], geo: null })
   const queueRef = useRef([])
   const recentRef = useRef(new Map()) // userId → time recorded on this device
@@ -91,6 +97,7 @@ export default function Kiosk() {
     } catch {
       rosterRef.current = (await localCache.get(ROSTER_KEY)) || rosterRef.current
     }
+    lookalikesRef.current = lookalikeIndex(rosterRef.current)
     setRosterCount(rosterRef.current.filter((p) => p.faceDescriptors?.length).length)
   }
 
@@ -342,7 +349,11 @@ export default function Kiosk() {
 
       if (REQUIRE_BLINK && !blinkRef.current.push(r.face.ear)) { setStatus({ kind: 'blink' }); continue }
 
-      const c = classify(rank(r.face.descriptor, rosterRef.current))
+      const c = classify(rank(r.face.descriptor, rosterRef.current), lookalikesRef.current)
+      const sk = streakRef.current
+      if (c.kind === 'match' && sk.userId === c.person.userId) sk.n += 1
+      else streakRef.current = c.kind === 'match' ? { userId: c.person.userId, n: 1 } : { userId: null, n: 0 }
+      const steady = c.kind === 'match' && streakRef.current.n >= ALREADY_STREAK && c.d <= STRICT_MATCH_MAX && c.margin >= STRICT_MARGIN
 
       // Already recorded in the last couple of minutes → tell them whether
       // it was their clock-in or clock-out (big card once, then a quiet
@@ -351,20 +362,12 @@ export default function Kiosk() {
       const st = c.kind === 'match' ? stateOf(c.person.userId) : null
       const outAfter = st?.open ? clockOutAllowedAt(st.open.checkIn, ctxRef.current.shift) : null
       const tooEarly = !!outAfter && Date.now() < Date.parse(outAfter)
-      if (c.kind === 'match' && (tooEarly || justRecorded(c.person.userId))) {
+      // Only a steady, unambiguous match skips the countdown; anything weaker
+      // goes through the normal hold and is re-checked at the end of it.
+      if (steady && (tooEarly || justRecorded(c.person.userId))) {
         framesRef.current = []
         holdRef.current = null
-        const { open } = st
-        const lastAt = open ? Date.parse(open.checkIn) || st.lastAt : st.lastAt
-        const action = open ? 'in' : 'out'
-        const shownAt = alreadyShownRef.current.get(c.person.userId) || 0
-        if (Date.now() - shownAt > 8000) {
-          alreadyShownRef.current.set(c.person.userId, Date.now())
-          greet({ already: true, person: c.person, action, at: lastAt, outAfter: tooEarly ? outAfter : null })
-        } else {
-          setStatus({ kind: 'done', person: c.person, action })
-          await sleep(250)
-        }
+        await showAlready(c.person)
         continue
       }
 
@@ -375,17 +378,31 @@ export default function Kiosk() {
       if (c.kind === 'match') {
         const h = holdRef.current
         if (!h || h.userId !== c.person.userId) {
-          holdRef.current = { userId: c.person.userId, person: c.person, start: Date.now(), ds: [c.d], misses: 0 }
+          holdRef.current = { userId: c.person.userId, person: c.person, start: Date.now(), ds: [c.d], descs: [r.face.descriptor], misses: 0 }
         } else {
-          h.ds.push(c.d); h.misses = 0
+          h.ds.push(c.d); h.descs.push(r.face.descriptor); h.misses = 0
         }
         const hh = holdRef.current
         const elapsed = Date.now() - hh.start
         if (elapsed >= HOLD_MS && hh.ds.length >= 2) {
           busyRef.current = true
           holdRef.current = null
-          const avgD = hh.ds.reduce((sum, x) => sum + x, 0) / hh.ds.length
-          await record(hh.person, { d: avgD, flagged: false })
+          framesRef.current = []
+          // Re-check on the average of every frame in the hold: lookalikes
+          // (relatives) that slipped through single frames end up here.
+          const final = decideAfterHold(hh.descs, hh.userId, rosterRef.current, lookalikesRef.current)
+          if (final.kind !== 'match') {
+            askToPick(final.candidates.length ? final.candidates : [{ person: hh.person, d: hh.ds.at(-1) }])
+            continue
+          }
+          const fst = stateOf(final.person.userId)
+          const fOutAfter = fst.open ? clockOutAllowedAt(fst.open.checkIn, ctxRef.current.shift) : null
+          if ((fOutAfter && Date.now() < Date.parse(fOutAfter)) || justRecorded(final.person.userId)) {
+            busyRef.current = false
+            await showAlready(final.person)
+            continue
+          }
+          await record(final.person, { d: final.d, flagged: false })
           continue
         }
         setStatus({ kind: 'holding', person: hh.person, left: Math.max(1, Math.ceil((HOLD_MS - elapsed) / 1000)), progress: Math.min(1, elapsed / HOLD_MS) })
@@ -412,14 +429,7 @@ export default function Kiosk() {
           greet({ unknown: true })
         } else {
           busyRef.current = true
-          setStatus({ kind: 'ambiguous', candidates })
-          setTimeout(() => {
-            setStatus((s) => {
-              if (s.kind !== 'ambiguous') return s
-              busyRef.current = false
-              return { kind: 'idle' }
-            })
-          }, 15000)
+          askToPick(candidates)
         }
       }
     }
@@ -474,6 +484,37 @@ export default function Kiosk() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  // "Already clocked in/out" card (big once, then a quiet banner while they
+  // still stand there so the next person can step in).
+  async function showAlready(person) {
+    const st = stateOf(person.userId)
+    const outAfter = st.open ? clockOutAllowedAt(st.open.checkIn, ctxRef.current.shift) : null
+    const tooEarly = !!outAfter && Date.now() < Date.parse(outAfter)
+    const lastAt = st.open ? Date.parse(st.open.checkIn) || st.lastAt : st.lastAt
+    const action = st.open ? 'in' : 'out'
+    const shownAt = alreadyShownRef.current.get(person.userId) || 0
+    if (Date.now() - shownAt > 8000) {
+      alreadyShownRef.current.set(person.userId, Date.now())
+      greet({ already: true, person, action, at: lastAt, outAfter: tooEarly ? outAfter : null })
+    } else {
+      setStatus({ kind: 'done', person, action })
+      await sleep(250)
+    }
+  }
+
+  // Not sure who it is → the worker taps their own name (record is flagged).
+  function askToPick(candidates) {
+    busyRef.current = true
+    setStatus({ kind: 'ambiguous', candidates })
+    setTimeout(() => {
+      setStatus((s) => {
+        if (s.kind !== 'ambiguous') return s
+        busyRef.current = false
+        return { kind: 'idle' }
+      })
+    }, 15000)
+  }
 
   function pickCandidate(c) {
     setStatus({ kind: 'idle' })

@@ -23,6 +23,10 @@ export const MATCH_MAX = 0.45 // best distance must be below this to auto-accept
 export const AMBIGUOUS_MAX = 0.55 // up to this, offer as a candidate to confirm
 export const MIN_MARGIN = 0.07 // best must beat the runner-up (another worker) by this much
 export const LOOKALIKE_WARN = 0.5 // enrollment: warn if a new face is this close to someone else
+// Workers who have an enrolled lookalike (relatives, twins) must clear a
+// stricter bar before the kiosk acts on them automatically.
+export const STRICT_MATCH_MAX = 0.4
+export const STRICT_MARGIN = 0.1
 
 let loading = null
 export function loadModels() {
@@ -81,6 +85,7 @@ export async function analyzeFrame(input) {
       score: main.detection.score,
       box: main.detection.box,
       ear: eyeAspectRatio(main.landmarks.positions),
+      pose: headPose(main.landmarks.positions),
     },
   }
 }
@@ -93,6 +98,67 @@ function ear6(p) {
 }
 function eyeAspectRatio(pts) {
   return (ear6(pts.slice(36, 42)) + ear6(pts.slice(42, 48))) / 2
+}
+
+/**
+ * Rough head pose from the 68 landmarks, in raw camera-image coordinates
+ * (NOT mirrored):
+ *  - yaw:   nose-tip horizontal offset from the eyes' midpoint, in units of the
+ *           distance between the eyes. ~0 facing the camera; the worker turning
+ *           to THEIR right moves it negative, to their left positive.
+ *  - pitch: where the nose tip sits between the eye line (0) and the mouth (1).
+ *           ~0.5 facing the camera; chin up → smaller, chin down → larger.
+ * Only differences from the worker's own frontal pose are used (see poseCheck),
+ * so face shape doesn't matter.
+ */
+export function headPose(pts) {
+  const avg = (list) => ({ x: list.reduce((t, p) => t + p.x, 0) / list.length, y: list.reduce((t, p) => t + p.y, 0) / list.length })
+  const le = avg(pts.slice(36, 42))
+  const re = avg(pts.slice(42, 48))
+  const eyes = { x: (le.x + re.x) / 2, y: (le.y + re.y) / 2 }
+  const iod = Math.hypot(re.x - le.x, re.y - le.y) || 1
+  const nose = pts[30]
+  const mouthY = (pts[48].y + pts[54].y) / 2
+  return {
+    yaw: (nose.x - eyes.x) / iod,
+    pitch: (nose.y - eyes.y) / ((mouthY - eyes.y) || 1),
+  }
+}
+
+// Guided enrolment: one descriptor per pose, each pose actually verified.
+// Angles stay moderate on purpose — the kiosk sees workers roughly front-on,
+// and extreme profiles make worse descriptors.
+export const POSE_YAW_MIN = 0.12
+export const POSE_YAW_MAX = 0.45
+export const POSE_PITCH_MIN = 0.07
+export const POSE_PITCH_MAX = 0.3
+export const ENROLL_POSES = [
+  { key: 'front', label: 'انظر إلى الكاميرا مباشرة' },
+  { key: 'right', label: 'أدر وجهك قليلًا إلى يمينك' },
+  { key: 'left', label: 'أدر وجهك قليلًا إلى يسارك' },
+  { key: 'up', label: 'ارفع ذقنك قليلًا إلى الأعلى' },
+  { key: 'down', label: 'اخفض رأسك قليلًا إلى الأسفل' },
+  { key: 'front2', label: 'انظر إلى الكاميرا مباشرة مرة أخرى' },
+]
+
+/**
+ * Is `pose` the one asked for? `base` is the worker's frontal pose (null
+ * while capturing the first, frontal, sample).
+ * → 'ok' | 'more' (not turned enough) | 'less' (turned too far) | 'center'
+ */
+export function poseCheck(key, pose, base) {
+  if (!pose) return 'more'
+  if (key === 'front' || key === 'front2') {
+    const b = base || { yaw: 0, pitch: pose.pitch }
+    return Math.abs(pose.yaw - b.yaw) < 0.08 && Math.abs(pose.pitch - b.pitch) < 0.06 ? 'ok' : 'center'
+  }
+  const dy = pose.yaw - base.yaw
+  const dp = pose.pitch - base.pitch
+  const amount = { right: -dy, left: dy, up: -dp, down: dp }[key]
+  const [min, max] = key === 'right' || key === 'left' ? [POSE_YAW_MIN, POSE_YAW_MAX] : [POSE_PITCH_MIN, POSE_PITCH_MAX]
+  if (amount < min) return 'more'
+  if (amount > max) return 'less'
+  return 'ok'
 }
 
 /** Tracks EAR over frames and reports when a full blink (open→closed→open) happened. */
@@ -142,11 +208,50 @@ export function rank(descriptor, roster) {
  *  - { kind: 'ambiguous', candidates:[...] } close to 2+ workers (lookalikes) or borderline
  *  - { kind: 'unknown' }                      nobody close enough
  */
-export function classify(ranking) {
+export function classify(ranking, lookalikes) {
   const [first, second] = ranking
   if (!first || first.d > AMBIGUOUS_MAX) return { kind: 'unknown', best: first?.d ?? null }
   const margin = second ? second.d - first.d : Infinity
-  if (first.d <= MATCH_MAX && margin >= MIN_MARGIN) return { kind: 'match', person: first.person, d: first.d, margin }
+  const strict = hasLookalike(lookalikes, first.person)
+  const maxD = strict ? STRICT_MATCH_MAX : MATCH_MAX
+  const minMargin = strict ? STRICT_MARGIN : MIN_MARGIN
+  if (first.d <= maxD && margin >= minMargin) return { kind: 'match', person: first.person, d: first.d, margin, strict }
+  const candidates = ranking.filter((r) => r.d <= AMBIGUOUS_MAX).slice(0, 3)
+  return { kind: 'ambiguous', candidates }
+}
+
+/**
+ * For every enrolled worker, the distance to the closest OTHER enrolled
+ * worker (min over all descriptor pairs). Built once per roster load.
+ * → Map<userId, number>
+ */
+export function lookalikeIndex(roster) {
+  const people = (roster || []).filter((p) => p.faceDescriptors?.length)
+  const out = new Map(people.map((p) => [p.userId, Infinity]))
+  for (let i = 0; i < people.length; i++) {
+    for (let j = i + 1; j < people.length; j++) {
+      let best = Infinity
+      for (const a of people[i].faceDescriptors) for (const b of people[j].faceDescriptors) best = Math.min(best, distance(a, b))
+      if (best < out.get(people[i].userId)) out.set(people[i].userId, best)
+      if (best < out.get(people[j].userId)) out.set(people[j].userId, best)
+    }
+  }
+  return out
+}
+export const hasLookalike = (index, person) => !!index && (index.get(person?.userId) ?? Infinity) < LOOKALIKE_WARN
+
+/**
+ * Final decision after the hold countdown: average every descriptor captured
+ * during the hold (much steadier than any single frame) and classify again.
+ * The result must still be the worker the countdown was showing; otherwise
+ * the worker picks their own name.
+ * → { kind:'match', person, d } | { kind:'ambiguous', candidates }
+ */
+export function decideAfterHold(descriptors, holdUserId, roster, lookalikes) {
+  if (!descriptors?.length) return { kind: 'ambiguous', candidates: [] }
+  const ranking = rank(meanDescriptor(descriptors), roster)
+  const c = classify(ranking, lookalikes)
+  if (c.kind === 'match' && c.person.userId === holdUserId) return c
   const candidates = ranking.filter((r) => r.d <= AMBIGUOUS_MAX).slice(0, 3)
   return { kind: 'ambiguous', candidates }
 }

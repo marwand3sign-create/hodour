@@ -1,25 +1,25 @@
 import { useEffect, useRef, useState } from 'react'
-import { X, Loader2, ScanFace, CheckCircle2, AlertTriangle, RotateCcw } from 'lucide-react'
-import { loadModels, analyzeFrame, rank, meanDescriptor, distance, compact, LOOKALIKE_WARN, MATCH_MAX } from '../lib/faceId'
+import { X, Loader2, ScanFace, CheckCircle2, AlertTriangle, RotateCcw, ArrowRight, ArrowLeft, ArrowUp, ArrowDown } from 'lucide-react'
+import { loadModels, analyzeFrame, rank, meanDescriptor, distance, compact, LOOKALIKE_WARN, MATCH_MAX, ENROLL_POSES, poseCheck } from '../lib/faceId'
 import { db } from '../lib/db'
 import { storage } from '../lib/storage'
 import { auth } from '../lib/auth'
 
-// Each step asks for a slightly different pose so the kiosk recognises the
-// worker from more than one angle.
-const STEPS = [
-  'انظر إلى الكاميرا مباشرة',
-  'أدر رأسك قليلًا إلى اليمين',
-  'أدر رأسك قليلًا إلى اليسار',
-  'ارفع ذقنك قليلًا',
-  'انظر إلى الكاميرا مباشرة مرة أخرى',
-]
+// Each step asks for a different head pose (front, right, left, up, down,
+// front) and only captures once the landmarks show the head really is in that
+// pose, so the kiosk recognises the worker from every angle they arrive at.
+const STEPS = ENROLL_POSES
 const SAMPLE_GAP_MS = 450
+const STEADY_FRAMES = 2 // pose must hold for this many frames before capture
+// If a pose still isn't detected after this long (unusual face, poor light),
+// take the sample anyway rather than leave the manager stuck.
+const RELAX_AFTER_MS = 10000
+const POSE_ICON = { right: ArrowRight, left: ArrowLeft, up: ArrowUp, down: ArrowDown }
 const MIN_FACE_PX = 90
 
 /**
- * Manager-side face enrollment for one worker: captures 5 recognition
- * descriptors (one per pose), checks they're consistent (same person), warns
+ * Manager-side face enrollment for one worker: captures one recognition
+ * descriptor per guided head pose, checks they're consistent (same person), warns
  * if the face is close to someone already enrolled (lookalikes), then saves
  * them to employees.face_descriptors for the kiosk to match against.
  */
@@ -30,6 +30,7 @@ export default function FaceEnroll({ profile, name, others = [], onClose, onSave
   const photoRef = useRef(null)
   const lastRef = useRef(0)
   const runRef = useRef(true)
+  const poseRef = useRef({ base: null, steady: 0, stepStart: 0 })
 
   const [phase, setPhase] = useState(profile.faceConsentAt ? 'loading' : 'consent') // consent | loading | capturing | review | saving | error
   const [agreed, setAgreed] = useState(false)
@@ -60,6 +61,7 @@ export default function FaceEnroll({ profile, name, others = [], onClose, onSave
       await v.play()
       samplesRef.current = []
       photoRef.current = null
+      poseRef.current = { base: null, steady: 0, stepStart: 0 }
       setCount(0)
       setPhase('capturing')
       loop()
@@ -76,19 +78,34 @@ export default function FaceEnroll({ profile, name, others = [], onClose, onSave
       let r
       try { r = await analyzeFrame(v) } catch { await sleep(200); continue }
       const n = samplesRef.current.length
-      if (r.count === 0) setHint('لا يظهر وجه — قرّب الوجه من الكاميرا')
-      else if (r.count > 1) setHint('يجب أن يظهر شخص واحد فقط أمام الكاميرا')
-      else if (r.face.box.width < MIN_FACE_PX) setHint('قرّب الوجه أكثر من الكاميرا')
-      else if (r.face.score < 0.7) setHint('حسّن الإضاءة ووجّه الوجه للكاميرا')
-      else if (Date.now() - lastRef.current >= SAMPLE_GAP_MS) {
-        if (n === 0) photoRef.current = await snapshot(v)
-        samplesRef.current.push(r.face.descriptor)
-        lastRef.current = Date.now()
-        setCount(samplesRef.current.length)
-        setHint(STEPS[Math.min(samplesRef.current.length, STEPS.length - 1)])
-        continue
-      } else setHint(STEPS[n])
-      await sleep(120)
+      const step = STEPS[n]
+      const ps = poseRef.current
+      if (!ps.stepStart) ps.stepStart = Date.now()
+      if (r.count === 0) { setHint('لا يظهر وجه — قرّب الوجه من الكاميرا'); ps.steady = 0 }
+      else if (r.count > 1) { setHint('يجب أن يظهر شخص واحد فقط أمام الكاميرا'); ps.steady = 0 }
+      else if (r.face.box.width < MIN_FACE_PX) { setHint('قرّب الوجه أكثر من الكاميرا'); ps.steady = 0 }
+      else if (r.face.score < 0.7 && (step.key === 'front' || step.key === 'front2')) { setHint('حسّن الإضاءة ووجّه الوجه للكاميرا'); ps.steady = 0 }
+      else {
+        const verdict = poseCheck(step.key, r.face.pose, ps.base)
+        const relaxed = Date.now() - ps.stepStart > RELAX_AFTER_MS
+        ps.steady = verdict === 'ok' || (relaxed && verdict !== 'less') ? ps.steady + 1 : 0
+        if (ps.steady >= STEADY_FRAMES && Date.now() - lastRef.current >= SAMPLE_GAP_MS) {
+          if (n === 0) {
+            photoRef.current = await snapshot(v)
+            ps.base = r.face.pose // the worker's own frontal pose; other steps are measured from it
+          }
+          samplesRef.current.push(r.face.descriptor)
+          lastRef.current = Date.now()
+          ps.steady = 0
+          ps.stepStart = Date.now()
+          setCount(samplesRef.current.length)
+          const next = STEPS[samplesRef.current.length]
+          if (next) setHint('✓ ممتاز — ' + next.label)
+          continue
+        }
+        setHint(verdict === 'less' ? 'ممتاز، لكن خفّف الميلان قليلًا' : verdict === 'center' ? STEPS[n].label : step.label)
+      }
+      await sleep(80)
     }
     if (runRef.current && samplesRef.current.length >= STEPS.length) review()
   }
@@ -98,7 +115,8 @@ export default function FaceEnroll({ profile, name, others = [], onClose, onSave
     const samples = samplesRef.current
     const mean = meanDescriptor(samples)
     // All samples must be the same person (guards against someone else stepping in mid-capture).
-    const consistent = samples.every((s) => distance(s, mean) < 0.4)
+    // Turned-head samples sit further from the mean than frontal ones, hence 0.5.
+    const consistent = samples.every((s) => distance(s, mean) < 0.5)
     const roster = others.filter((o) => o.userId !== profile.userId && o.faceDescriptors?.length)
     const lookalikes = rank(mean, roster)
       .filter((r) => r.d < LOOKALIKE_WARN)
@@ -172,14 +190,23 @@ export default function FaceEnroll({ profile, name, others = [], onClose, onSave
           <>
             <div className="relative rounded-2xl overflow-hidden bg-black aspect-[4/3]">
               <video ref={videoRef} playsInline muted className="w-full h-full object-cover -scale-x-100" />
+              {phase === 'capturing' && STEPS[count] && POSE_ICON[STEPS[count].key] && (() => {
+                const Icon = POSE_ICON[STEPS[count].key]
+                // The preview is mirrored, so "your right" is the right side of the screen.
+                const pos = { right: 'right-3 top-1/2 -translate-y-1/2', left: 'left-3 top-1/2 -translate-y-1/2', up: 'top-3 left-1/2 -translate-x-1/2', down: 'bottom-3 left-1/2 -translate-x-1/2' }[STEPS[count].key]
+                return <div className={`absolute ${pos} rounded-full bg-cyan-400/90 text-black p-2 animate-pulse`}><Icon size={28} /></div>
+              })()}
+              {phase === 'capturing' && (
+                <div className="absolute top-2 right-2 text-[11px] bg-black/60 text-white/80 rounded-full px-2 py-0.5 tabular-nums">{Math.min(count + 1, STEPS.length)}/{STEPS.length}</div>
+              )}
               {phase === 'loading' && (
                 <div className="absolute inset-0 flex items-center justify-center text-white/70"><Loader2 className="animate-spin" /></div>
               )}
             </div>
-            <div className="text-center text-cyan-200 text-sm min-h-[1.25rem]">{hint}</div>
+            <div className="text-center text-cyan-200 text-base font-semibold min-h-[1.5rem]">{hint}</div>
             <div className="flex gap-1.5 justify-center">
-              {STEPS.map((_, i) => (
-                <span key={i} className={`h-1.5 w-8 rounded-full ${i < count ? 'bg-cyan-400' : 'bg-white/15'}`} />
+              {STEPS.map((st, i) => (
+                <span key={st.key} title={st.label} className={`h-1.5 w-8 rounded-full ${i < count ? 'bg-cyan-400' : i === count ? 'bg-cyan-400/40' : 'bg-white/15'}`} />
               ))}
             </div>
           </>
@@ -190,7 +217,7 @@ export default function FaceEnroll({ profile, name, others = [], onClose, onSave
         {(phase === 'review' || phase === 'saving') && result && (
           <div className="space-y-3 text-sm">
             {result.consistent ? (
-              <div className="flex items-center gap-2 text-emerald-300"><CheckCircle2 size={16} /> تم التقاط 5 صور للوجه بنجاح</div>
+              <div className="flex items-center gap-2 text-emerald-300"><CheckCircle2 size={16} /> تم التقاط {STEPS.length} صور للوجه من زوايا مختلفة</div>
             ) : (
               <div className="flex items-start gap-2 text-red-300">
                 <AlertTriangle size={16} className="shrink-0 mt-0.5" />
